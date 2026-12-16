@@ -27,7 +27,7 @@ if (config && drawer && actions) {
   button.type = 'button';
   button.className = 'button gold';
   button.textContent = 'Rebuild / Reissue';
-  button.title = 'Replace an operational license while preserving the original protected purchase record.';
+  button.title = 'Recover a paid kiosk key or rebuild an eligible license while preserving its purchase record.';
   actions.insertBefore(button, actions.querySelector('#drawer-purge-customer') || null);
 
   const modal = document.createElement('div');
@@ -37,19 +37,19 @@ if (config && drawer && actions) {
     <section class="rebuild-card" role="dialog" aria-modal="true" aria-labelledby="rebuild-title">
       <p class="eyebrow">LICENSE REBUILD</p>
       <h2 id="rebuild-title">Rebuild & reissue license</h2>
-      <p class="muted">Use this when a customer/license record needs to be rebuilt from an existing purchase. The old operational license is removed, protected Stripe/tax/legal evidence is retained, and a fresh license key is issued against the same purchase.</p>
-      <div class="rebuild-warning">This invalidates the old license key. The replacement key is shown only once after the rebuild.</div>
+      <p id="rebuild-description" class="muted">Choose an existing purchase to recover its original kiosk license key or rebuild an eligible non-kiosk license.</p>
+      <div id="rebuild-warning" class="rebuild-warning">Review the original purchase before continuing.</div>
       <form id="rebuild-form">
         <div class="rebuild-grid">
           <label class="full">Existing purchase<select name="purchaseId" required></select></label>
           <label class="full">License to replace<select name="oldLicenseId" required></select></label>
-          <label>Purchase source<select name="channel" required><option value="website_usd">Website USD</option><option value="second_life_marketplace">Second Life Marketplace</option><option value="manual">Manual / In-world</option><option value="promo">Promo / Comp</option></select></label>
-          <label>License tier<select name="tier" required><option value="3">3 avatars</option><option value="5">5 avatars</option><option value="10">10 avatars</option></select></label>
+          <label>Purchase source<select name="channel" required><option value="website_usd">Website USD</option><option value="second_life_marketplace">Second Life Marketplace</option><option value="linden_kiosk">Linden in-world kiosk</option><option value="manual">Manual</option><option value="promo">Promo / Comp</option></select></label>
+          <label>License tier<select name="tier" required><option value="1">1 avatar</option><option value="3">3 avatars</option><option value="5">5 avatars</option><option value="10">10 avatars</option></select></label>
           <label>Email<input name="email" type="email" autocomplete="off"></label>
           <label>Avatar name<input name="avatarName" type="text" maxlength="100" autocomplete="off"></label>
           <label class="full">Primary avatar UUID<input name="avatarUuid" type="text" maxlength="36" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000"></label>
           <label class="full">Reason<textarea name="reason">Back Office rebuild/reissue</textarea></label>
-          <label class="full">Type REBUILD to confirm<input name="confirmation" type="text" autocomplete="off" required></label>
+          <label class="full"><span id="rebuild-confirm-label">Type REBUILD to confirm</span><input name="confirmation" type="text" autocomplete="off" required></label>
         </div>
         <p id="rebuild-message" class="message" role="status"></p>
         <div id="rebuild-result" class="rebuild-result" hidden></div>
@@ -62,6 +62,13 @@ if (config && drawer && actions) {
   const message = modal.querySelector('#rebuild-message');
   const resultBox = modal.querySelector('#rebuild-result');
   let currentCustomerId = null;
+  let selectedPurchase = null;
+  let selectedLicense = null;
+  const submit = form.querySelector('button[type="submit"]');
+  const warning = modal.querySelector('#rebuild-warning');
+  const description = modal.querySelector('#rebuild-description');
+  const confirmLabel = modal.querySelector('#rebuild-confirm-label');
+  const cancelButton = modal.querySelector('#rebuild-cancel');
 
   button.addEventListener('click', open);
   modal.querySelector('#rebuild-cancel').addEventListener('click', close);
@@ -73,6 +80,12 @@ if (config && drawer && actions) {
     try {
       message.textContent = 'Loading customer purchases…';
       resultBox.hidden = true;
+      resultBox.textContent = '';
+      selectedPurchase = null;
+      selectedLicense = null;
+      submit.disabled = true;
+      cancelButton.textContent = 'Cancel';
+      cancelButton.onclick = null;
       const identity = drawerIdentity();
       const customer = await resolveCustomer(identity);
       if (!customer) throw new Error('Could not uniquely match this customer record.');
@@ -96,7 +109,6 @@ if (config && drawer && actions) {
       form.elements.reason.value = 'Back Office rebuild/reissue';
       form.elements.confirmation.value = '';
       prefillFromPurchase(purchases[0], licenses);
-      message.textContent = 'Review the retained purchase information, make any corrections, then type REBUILD.';
       purchaseSelect.onchange = () => { prefillFromPurchase(preview.purchases.find(p => p.id === purchaseSelect.value), preview.licenses); };
     } catch (error) {
       message.textContent = error?.message || 'Could not prepare the rebuild.';
@@ -106,43 +118,83 @@ if (config && drawer && actions) {
   }
 
   function prefillFromPurchase(purchase, licenses) {
-    if (!purchase) return;
-    if (['website_usd','second_life_marketplace','manual','promo'].includes(purchase.channel)) form.elements.channel.value = purchase.channel;
-    form.elements.tier.value = String(purchase.license_tier || 3);
-    if (purchase.purchaser_email) form.elements.email.value = purchase.purchaser_email;
-    if (purchase.purchaser_avatar_name) form.elements.avatarName.value = purchase.purchaser_avatar_name;
-    if (purchase.purchaser_avatar_uuid) form.elements.avatarUuid.value = purchase.purchaser_avatar_uuid;
-    const linked = licenses.find(l => l.id === purchase.license_id || l.purchase_id === purchase.id);
+    selectedPurchase = purchase || null;
+    selectedLicense = null;
+    resultBox.hidden = true;
+    resultBox.textContent = '';
+    submit.disabled = true;
+    if (!purchase) { message.textContent = 'Select a purchase.'; return; }
+    const kiosk = purchase.channel === 'linden_kiosk';
+    const supported = ['linden_kiosk','website_usd','second_life_marketplace','manual','promo'];
+    const linked = licenses.find(l => l.id === purchase.license_id && l.purchase_id === purchase.id);
+    selectedLicense = linked || null;
+    form.elements.channel.disabled = kiosk;
+    form.elements.tier.disabled = kiosk;
+    form.elements.oldLicenseId.disabled = kiosk;
+    for (const field of ['email','avatarName','avatarUuid']) form.elements[field].readOnly = kiosk;
+    if (supported.includes(purchase.channel)) form.elements.channel.value = purchase.channel;
+    else form.elements.channel.value = '';
+    form.elements.tier.value = String(purchase.license_tier || '');
+    if (kiosk || purchase.purchaser_email) form.elements.email.value = purchase.purchaser_email || '';
+    if (kiosk || purchase.purchaser_avatar_name) form.elements.avatarName.value = purchase.purchaser_avatar_name || '';
+    if (kiosk || purchase.purchaser_avatar_uuid) form.elements.avatarUuid.value = purchase.purchaser_avatar_uuid || '';
     if (linked) form.elements.oldLicenseId.value = linked.id;
+    else if (kiosk) form.elements.oldLicenseId.value = '';
+    form.elements.confirmation.value = '';
+    form.elements.reason.value = kiosk ? 'Back Office kiosk key recovery' : 'Back Office rebuild/reissue';
+    confirmLabel.textContent = kiosk ? 'Type RECOVER to confirm' : 'Type REBUILD to confirm';
+    submit.textContent = kiosk ? 'Recover Original Key' : 'Rebuild & Issue New Key';
+    modal.querySelector('#rebuild-title').textContent = kiosk ? 'Recover in-world kiosk license' : 'Rebuild & reissue license';
+    description.textContent = kiosk ? 'Recover the key from the original paid kiosk purchase. Nothing is reissued, invalidated, or removed.' : 'Use this when a customer/license record needs to be rebuilt from an existing purchase. The old operational license is removed and protected purchase evidence is retained.';
+    warning.textContent = kiosk ? 'The original license, linked avatar, capacity and purchase history remain unchanged. Recovery is refused if the original key no longer matches the active license.' : 'This invalidates the old license key. The replacement key is shown only once after the rebuild.';
+    if (!supported.includes(purchase.channel) || !['1','3','5','10'].includes(String(purchase.license_tier))) {
+      message.textContent = 'This purchase source or tier is not supported.'; return;
+    }
+    if (kiosk && (!linked || linked.status !== 'active' || purchase.status !== 'paid' || !isUuid(purchase.purchaser_avatar_uuid))) {
+      message.textContent = 'Recovery needs a paid purchase linked to its original active license and purchasing avatar.'; return;
+    }
+    submit.disabled = false;
+    message.textContent = kiosk ? 'Review the original purchase, then type RECOVER.' : 'Review the retained purchase information, make any corrections, then type REBUILD.';
   }
 
   async function rebuild(event) {
     event.preventDefault();
-    if (!currentCustomerId) return;
+    if (!currentCustomerId || !selectedPurchase || submit.disabled) return;
+    const kiosk = selectedPurchase.channel === 'linden_kiosk';
     const payload = Object.fromEntries(new FormData(form));
-    if (String(payload.confirmation || '').trim().toUpperCase() !== 'REBUILD') {
-      message.textContent = 'Type REBUILD to confirm.';
+    if (kiosk) {
+      if (!selectedLicense) return;
+      Object.assign(payload, { channel:'linden_kiosk', tier:String(selectedPurchase.license_tier), oldLicenseId:selectedLicense.id, avatarUuid:selectedPurchase.purchaser_avatar_uuid });
+    }
+    const phrase = kiosk ? 'RECOVER' : 'REBUILD';
+    if (String(payload.confirmation || '').trim().toUpperCase() !== phrase) {
+      message.textContent = 'Type '+phrase+' to confirm.';
       return;
     }
     if (payload.avatarUuid && !isUuid(payload.avatarUuid)) {
       message.textContent = 'The avatar UUID is not valid.';
       return;
     }
-    if (!confirm('Replace the selected license with a fresh license key while retaining the original protected purchase record?')) return;
-    const submit = form.querySelector('button[type="submit"]');
+    if (!confirm(kiosk ? 'Recover the original license key from this paid kiosk purchase without changing the license?' : 'Replace the selected license with a fresh license key while retaining the original protected purchase record?')) return;
     submit.disabled = true;
-    message.textContent = 'Rebuilding license…';
+    form.elements.purchaseId.disabled = true;
+    cancelButton.disabled = true;
+    message.textContent = kiosk ? 'Recovering original key…' : 'Rebuilding license…';
     try {
-      const response = await call({ action:'rebuild', customerId:currentCustomerId, ...payload });
+      const response = await call({ action:kiosk?'recover_kiosk':'rebuild', customerId:currentCustomerId, ...payload });
+      if (!response.licenseKey || (kiosk ? response.recovered !== true : response.rebuilt !== true)) throw new Error('No confirmed result was returned.');
       const number = response.license?.license_number ?? '—';
       resultBox.hidden = false;
-      resultBox.innerHTML = `<strong>Replacement license #${escapeHtml(number)}</strong><br><code>${escapeHtml(response.licenseKey)}</code><br><span class="muted">Copy this key now. Only its secure hash is stored.</span>`;
-      message.textContent = 'Rebuild complete. The old key is invalid and the retained purchase now points to the replacement license.';
-      form.querySelector('#rebuild-cancel').textContent = 'Close & Refresh';
-      form.querySelector('#rebuild-cancel').onclick = () => location.reload();
+      resultBox.innerHTML = `<strong>${kiosk?'Original':'Replacement'} license #${escapeHtml(number)}</strong><br><code>${escapeHtml(response.licenseKey)}</code><br><span class="muted">${kiosk?'This is the verified existing key. Copy it for the confirmed customer.':'Copy this key now. Only its secure hash is stored.'}</span>`;
+      message.textContent = kiosk ? 'Original key recovered. The existing license and purchase are unchanged.' : 'Rebuild complete. The old key is invalid and the retained purchase now points to the replacement license.';
+      cancelButton.textContent = kiosk ? 'Close' : 'Close & Refresh';
+      if (!kiosk) cancelButton.onclick = () => location.reload();
     } catch (error) {
-      message.textContent = error?.message || 'Could not rebuild the license.';
+      message.textContent = error?.message || (kiosk?'Could not recover the original key.':'Could not rebuild the license.');
       submit.disabled = false;
+      form.elements.purchaseId.disabled = false;
+    } finally {
+      cancelButton.disabled = false;
     }
   }
 
@@ -156,10 +208,15 @@ if (config && drawer && actions) {
   }
 
   function close() {
+    if (cancelButton.disabled) return;
     modal.hidden = true;
     currentCustomerId = null;
+    selectedPurchase = null;
+    selectedLicense = null;
     message.textContent = '';
     resultBox.hidden = true;
+    resultBox.textContent = '';
+    form.elements.purchaseId.disabled = false;
     form.reset();
   }
 
